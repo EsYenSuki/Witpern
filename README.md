@@ -64,10 +64,20 @@ active detection `mode`, and current metrics and threshold values:
   and `captureId`.
 - `dots` with `source: "training"` and `auto: true` — each **Auto-label from heuristic** sample, with
   its `label`. These are sent so the collector can retrain from every visitor's labeled frames.
+- `perf` with `source: "model"` — model timing, sent once every 10 kNN/MLP inferences. It contains
+  the dot frame, `pDown`, model size and a `perf` object with feature-extraction time,
+  prediction time, total inference time, max inference time, average interval between inferences,
+  and an estimated CPU share.
 
 Events are sent in FIFO order through a queue (up to 200) so rep events keep their order. If a send
 fails, events stay queued and can be retried with **Retry queued**. Frame events can add meaningful
 traffic (~10 events/s), so use a stable connection and watch the counter card's send status.
+
+The `perf` numbers are measured with `performance.now()`. Heuristic mode has no model inference, so
+it sends no `perf` events. Browsers do not expose true process CPU usage, so `cpuEstimatePct` is the
+average inference time divided by the average time between inferences
+(`inferenceMs / frameIntervalMs × 100`, capped at 100). It is a share-of-frame estimate, not an OS
+CPU percentage. `hardwareConcurrency` is included for context.
 
 The collector stores events as JSON arrays in `server/data/dots-YYYY-MM-DD/<sessionId>.json`, with
 the newest event in `server/data/latest.json`. `POST /collect` needs no login; viewing the data pages

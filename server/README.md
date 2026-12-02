@@ -123,6 +123,38 @@ and `mode` (`heuristic`, `knn` or `mlp`) and `classifier: { source, pDown, valid
 which detector and which collection path produced each event. Older events without these fields
 still load normally.
 
+The page also sends one `perf` event every 10 kNN/MLP inferences (`source: "model"`). It carries the
+same dot frame and a `perf` object:
+
+```json
+{
+  "event": "perf",
+  "source": "model",
+  "mode": "mlp",
+  "perf": {
+    "samples": 10,
+    "featureMs": 0.18,
+    "predictMs": 0.04,
+    "inferenceMs": 0.22,
+    "maxInferenceMs": 0.41,
+    "frameIntervalMs": 33.4,
+    "cpuEstimatePct": 0.66,
+    "cpuEstimateSource": "inferenceMs / frameIntervalMs",
+    "rawPDown": 0.81,
+    "firstFrame": 410,
+    "lastFrame": 428,
+    "dotCount": 33,
+    "modelSamples": 196,
+    "featureCount": 23,
+    "hardwareConcurrency": 8
+  }
+}
+```
+
+`cpuEstimatePct` is a frame-share estimate, not OS CPU usage: browsers do not expose process CPU
+time. Each `perf` event covers `samples` inferences, so divide the reported values by `samples` only
+if you need per-inference numbers (the times are already averages).
+
 Example event:
 
 ```json

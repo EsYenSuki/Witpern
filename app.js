@@ -10,9 +10,12 @@ const SEND_FORMAT = "posetrack-dot-events";
 const SEND_TIMEOUT_MS = 8000;
 const SEND_PENDING_LIMIT = 200;
 const DOT_EVENT = "dots";
+const PERF_EVENT = "perf";
+const PERF_SAMPLE_EVERY = 10;
 const EVENT_SOURCE_FRAME = "frame";
 const EVENT_SOURCE_CAPTURE = "capture";
 const EVENT_SOURCE_TRAINING = "training";
+const EVENT_SOURCE_MODEL = "model";
 const SEND_SETTINGS_KEY = "posetrack.send";
 const MODE_SETTINGS_KEY = "posetrack.mode";
 const MODEL_SETTINGS_PREFIX = "posetrack.model.";
@@ -92,6 +95,20 @@ const state = {
   lastTrackingStatus: "",
   downProbability: 0,
   downProbabilityAt: 0,
+  perf: {
+    lastInferenceAt: 0,
+    acc: {
+      count: 0,
+      featureMs: 0,
+      predictMs: 0,
+      inferenceMs: 0,
+      maxInferenceMs: 0,
+      intervalMs: 0,
+      intervalCount: 0,
+      firstFrame: 0,
+      lastFrame: 0,
+    },
+  },
   isMobile: coarsePointer || window.innerWidth <= 560,
   facingMode: coarsePointer ? "environment" : "user",
   lastLandmarks: [],
@@ -414,6 +431,7 @@ function setMode(mode, { announce = true } = {}) {
     // Mode still applies for this session.
   }
 
+  resetModelPerf();
   updateModeUI();
   resetPhaseForModeSwitch();
 
@@ -1105,6 +1123,109 @@ function sendDotsEvent(source, details = {}) {
   void flushPendingEvents();
 }
 
+function resetPerfAccumulator() {
+  state.perf.acc = {
+    count: 0,
+    featureMs: 0,
+    predictMs: 0,
+    inferenceMs: 0,
+    maxInferenceMs: 0,
+    intervalMs: 0,
+    intervalCount: 0,
+    firstFrame: 0,
+    lastFrame: 0,
+  };
+}
+
+function resetModelPerf() {
+  state.perf.lastInferenceAt = 0;
+  resetPerfAccumulator();
+}
+
+/** Aggregate a window of model inferences so perf events are tiny and less noisy. */
+function recordModelPerf(phase) {
+  const perf = phase && phase.perf;
+  if (!perf) return;
+
+  const tracker = state.perf;
+  const acc = tracker.acc;
+  const interval =
+    tracker.lastInferenceAt > 0 ? Math.max(0, perf.startedAt - tracker.lastInferenceAt) : null;
+  tracker.lastInferenceAt = perf.startedAt;
+
+  if (acc.count === 0) acc.firstFrame = state.landmarkFrame;
+  acc.count += 1;
+  acc.featureMs += perf.featureMs;
+  acc.predictMs += perf.predictMs;
+  acc.inferenceMs += perf.inferenceMs;
+  acc.maxInferenceMs = Math.max(acc.maxInferenceMs, perf.inferenceMs);
+  acc.lastFrame = state.landmarkFrame;
+  if (interval != null && interval > 0) {
+    acc.intervalMs += interval;
+    acc.intervalCount += 1;
+  }
+
+  if (acc.count < PERF_SAMPLE_EVERY) return;
+
+  const samples = acc.count;
+  const avgInferenceMs = acc.inferenceMs / samples;
+  const avgFrameIntervalMs = acc.intervalCount ? acc.intervalMs / acc.intervalCount : null;
+  const cpuEstimatePct =
+    avgFrameIntervalMs && avgFrameIntervalMs > 0
+      ? Math.min(100, (avgInferenceMs / avgFrameIntervalMs) * 100)
+      : null;
+
+  sendPerfEvent({
+    samples,
+    featureMs: acc.featureMs / samples,
+    predictMs: acc.predictMs / samples,
+    inferenceMs: avgInferenceMs,
+    maxInferenceMs: acc.maxInferenceMs,
+    frameIntervalMs: avgFrameIntervalMs,
+    cpuEstimatePct,
+    rawPDown: perf.rawPDown,
+    firstFrame: acc.firstFrame,
+    lastFrame: acc.lastFrame,
+    dotCount: perf.dotCount,
+    modelSamples: state.classifiers[state.mode] ? state.classifiers[state.mode].sampleCount : null,
+    featureCount: window.PoseClassifiers ? window.PoseClassifiers.FEATURE_COUNT : null,
+    hardwareConcurrency:
+      typeof navigator !== "undefined" && navigator.hardwareConcurrency
+        ? navigator.hardwareConcurrency
+        : null,
+  });
+  resetPerfAccumulator();
+}
+
+/** Send an aggregated model timing record through the same queue as dot events. */
+function sendPerfEvent(stats) {
+  if (!isSendReady()) return;
+
+  const event = buildSendEvent(PERF_EVENT);
+  event.source = EVENT_SOURCE_MODEL;
+  event.perf = {
+    samples: stats.samples,
+    featureMs: roundNumber(stats.featureMs),
+    predictMs: roundNumber(stats.predictMs),
+    inferenceMs: roundNumber(stats.inferenceMs),
+    maxInferenceMs: roundNumber(stats.maxInferenceMs),
+    frameIntervalMs:
+      stats.frameIntervalMs == null ? null : roundNumber(stats.frameIntervalMs),
+    cpuEstimatePct:
+      stats.cpuEstimatePct == null ? null : Math.round(stats.cpuEstimatePct * 100) / 100,
+    cpuEstimateSource: "inferenceMs / frameIntervalMs",
+    rawPDown: Number.isFinite(stats.rawPDown) ? roundNumber(stats.rawPDown) : null,
+    firstFrame: stats.firstFrame,
+    lastFrame: stats.lastFrame,
+    dotCount: stats.dotCount,
+    modelSamples: stats.modelSamples,
+    featureCount: stats.featureCount,
+    hardwareConcurrency: stats.hardwareConcurrency,
+  };
+  queueSendEvent(event);
+  void flushPendingEvents();
+}
+
 function queueSendEvent(event) {
   const pending = state.sender.pending;
   pending.push(event);
@@ -1158,7 +1279,9 @@ async function flushPendingEvents() {
       const sentLabel =
         next.event === DOT_EVENT
           ? `Sent dots (${next.source}, frame ${next.frame})`
-          : `Sent ${next.event} = 1`;
+          : next.event === PERF_EVENT
+            ? `Sent perf (${next.mode}, ${next.perf ? next.perf.inferenceMs : "?"} ms)`
+            : `Sent ${next.event} = 1`;
       updateSendStatus(`${sentLabel} · ${new Date().toLocaleTimeString()}`, "success");
     }
   } finally {
@@ -1590,6 +1713,12 @@ function heuristicPhase(metrics) {
   return { down, up, pDown, source: MODE_HEURISTIC, valid: true, fallback: false };
 }
 
+function perfNow() {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
 function classifyPhase(landmarks, metrics, dt) {
   const phase = heuristicPhase(metrics);
   if (state.mode === MODE_HEURISTIC) return phase;
@@ -1598,19 +1727,33 @@ function classifyPhase(landmarks, metrics, dt) {
   const classifier = state.classifiers[state.mode];
   if (!api || !classifier) return { ...phase, fallback: true, valid: false };
 
+  const startedAt = perfNow();
   const features = api.extractFeatures(landmarks);
+  const featureMs = perfNow() - startedAt;
   if (!features) return { ...phase, fallback: true, classifierValid: false, valid: false };
 
+  const predictStartedAt = perfNow();
   let result;
   try {
     result = classifier.predict(features);
   } catch {
     return { ...phase, fallback: true, classifierValid: false, valid: false };
   }
+  const predictMs = perfNow() - predictStartedAt;
+  const inferenceMs = perfNow() - startedAt;
 
   const raw = Number.isFinite(result.pDown) ? result.pDown : 0.5;
+  const perf = {
+    startedAt,
+    featureMs,
+    predictMs,
+    inferenceMs,
+    rawPDown: raw,
+    dotCount: landmarks.length,
+  };
+
   if (result.valid === false) {
-    return { ...phase, pDown: raw, fallback: true, classifierValid: false, valid: false };
+    return { ...phase, pDown: raw, fallback: true, classifierValid: false, valid: false, perf };
   }
 
   // Same EMA time constant as the heuristic, so probability behaves alike at any FPS.
@@ -1626,6 +1769,7 @@ function classifyPhase(landmarks, metrics, dt) {
     source: state.mode,
     valid: true,
     fallback: false,
+    perf,
   };
 }
 
@@ -1666,6 +1810,7 @@ function preparePhase(landmarks, metrics, now) {
   pushup.source = phase.source;
   pushup.classifierValid = phase.valid !== false;
 
+  recordModelPerf(phase);
   updateArmValuesText(phase);
   maybeAutoLabel(landmarks, metrics, phase);
   return phase;

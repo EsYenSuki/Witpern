@@ -411,6 +411,28 @@ canvas {
   cursor: not-allowed;
 }
 
+.mode-btn.unavailable {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+.mode-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 3px;
+  margin-bottom: 6px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: rgba(2, 6, 23, 0.5);
+}
+
+.mode-control {
+  padding-bottom: 14px;
+}
+
 .btn:focus-visible,
 .mode-btn:focus-visible,
 .mini-btn:focus-visible,
@@ -641,6 +663,26 @@ input[type="range"] {
   color: var(--muted);
   font-size: 11px;
   line-height: 1.4;
+}
+
+.training-block {
+  margin: 16px 0 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(2, 6, 23, 0.28);
+}
+
+.training-title {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.training-block .toggle {
+  padding: 12px 0 0;
+  font-size: 12px;
 }
 
 .capture-list {

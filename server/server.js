@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const fsp = fs.promises;
 const path = require("node:path");
 const { randomUUID, timingSafeEqual } = require("node:crypto");
+const AutoTrain = require("./auto_train.js");
 
 function loadEnvFile(filePath) {
   let content;
@@ -52,12 +53,39 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SESSION_FILE_PATTERN = /^([A-Za-z0-9_-]{1,128})\.json$/;
 const UNKNOWN_SESSION = "unknown";
 
+const rawModelsDir = process.env.MODELS_DIR || path.resolve(__dirname, "..", "models");
+const MODELS_DIR = path.isAbsolute(rawModelsDir) ? rawModelsDir : path.resolve(__dirname, rawModelsDir);
+function positiveNumber(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+const AUTO_TRAIN_MIN_SAMPLES = positiveNumber(process.env.AUTO_TRAIN_MIN_SAMPLES, 40);
+const AUTO_TRAIN_MAX_SAMPLES = positiveNumber(process.env.AUTO_TRAIN_MAX_SAMPLES, 400);
+const AUTO_TRAIN_MIN_INTERVAL_MS = positiveNumber(
+  process.env.AUTO_TRAIN_MIN_INTERVAL_MS,
+  5 * 60 * 1000,
+);
+const AUTO_TRAIN_DEBOUNCE_MS = positiveNumber(process.env.AUTO_TRAIN_DEBOUNCE_MS, 20 * 1000);
+const AUTO_TRAIN_VARIANTS = positiveNumber(process.env.AUTO_TRAIN_VARIANTS, 6);
+const AUTO_TRAIN_EPOCHS = positiveNumber(process.env.AUTO_TRAIN_EPOCHS, 500);
+let autoTrainEnabled = process.env.AUTO_TRAIN !== "0";
+
 function publicCollectUrl() {
   const base = CLOUDFLARE_URL.replace(/\/+$/, "");
   return base ? `${base}/collect` : "";
 }
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+
+if (autoTrainEnabled) {
+  try {
+    fs.mkdirSync(MODELS_DIR, { recursive: true });
+  } catch (error) {
+    autoTrainEnabled = false;
+    console.warn(`Auto-train disabled; cannot write ${MODELS_DIR}: ${error.message}`);
+  }
+}
 
 if (!AUTH_ENABLED) {
   console.warn("Warning: COLLECT_USER/COLLECT_PASS not set — data pages are open to anyone.");
@@ -155,6 +183,82 @@ function appendEvent(record) {
 
   writeChain = task.catch((error) => console.error(`Could not save event: ${error.message}`));
   return task;
+}
+
+let labeledSinceTrain = 0;
+let lastTrainAt = 0;
+let lastAttemptAt = 0;
+let trainingTimer = null;
+let trainingBusy = false;
+
+function scheduleAutoTrain() {
+  if (!autoTrainEnabled || trainingBusy || labeledSinceTrain < AUTO_TRAIN_MIN_SAMPLES) return;
+
+  const wait = Math.max(
+    AUTO_TRAIN_DEBOUNCE_MS,
+    lastAttemptAt + AUTO_TRAIN_MIN_INTERVAL_MS - Date.now(),
+  );
+  if (trainingTimer) clearTimeout(trainingTimer);
+  trainingTimer = setTimeout(() => {
+    trainingTimer = null;
+    void runAutoTrainCycle();
+  }, wait);
+  trainingTimer.unref?.();
+}
+
+async function runAutoTrainNow() {
+  if (!autoTrainEnabled) return { ok: false, reason: "auto-train is disabled" };
+  if (trainingBusy) return { ok: false, reason: "training already running" };
+
+  trainingBusy = true;
+  lastAttemptAt = Date.now();
+  console.log(`Auto-train starting (${labeledSinceTrain} new labeled events)...`);
+
+  try {
+    const result = await AutoTrain.runAutoTrain({
+      dataDir: DATA_DIR,
+      modelsDir: MODELS_DIR,
+      minPerLabel: Math.max(5, Math.floor(AUTO_TRAIN_MIN_SAMPLES / 2)),
+      maxSamples: AUTO_TRAIN_MAX_SAMPLES,
+      variants: AUTO_TRAIN_VARIANTS,
+      epochs: AUTO_TRAIN_EPOCHS,
+    });
+
+    if (result.ok) {
+      labeledSinceTrain = 0;
+      lastTrainAt = Date.now();
+      console.log(
+        `Auto-train published snapshot ${result.snapshot} ` +
+          `(${result.counts.up} UP / ${result.counts.down} DOWN) -> ${MODELS_DIR}`,
+      );
+    } else {
+      console.log(`Auto-train skipped: ${result.reason}`);
+    }
+    return result;
+  } catch (error) {
+    const message = error.message || String(error);
+    console.error(`Auto-train failed: ${message}`);
+    return { ok: false, reason: message };
+  } finally {
+    trainingBusy = false;
+    scheduleAutoTrain();
+  }
+}
+
+async function runAutoTrainCycle() {
+  if (!autoTrainEnabled || trainingBusy || labeledSinceTrain < AUTO_TRAIN_MIN_SAMPLES) return;
+  if (Date.now() - lastAttemptAt < AUTO_TRAIN_MIN_INTERVAL_MS) {
+    scheduleAutoTrain();
+    return;
+  }
+  await runAutoTrainNow();
+}
+
+function noteTrainableEvent(record) {
+  if (!autoTrainEnabled || !AutoTrain.labelFromEvent(record)) return;
+  if (!AutoTrain.pointsFromDots(record.dots || record.points)) return;
+  labeledSinceTrain += 1;
+  scheduleAutoTrain();
 }
 
 async function describeDataFile(fullPath, name, sessionId = null) {
@@ -261,7 +365,7 @@ function renderIndex(files) {
     ${AUTH_ENABLED ? "<p>The data pages require the username and password from <code>.env</code>.</p>" : ""}
     <h2>JSON files</h2>
     <ul>${items}</ul>
-    <p><a href="/data">All files as JSON</a> · <a href="/health">Health check</a></p>
+    <p><a href="/data">All files as JSON</a> · <a href="/health">Health check</a> · <a href="/model/status">Model status</a></p>
   </body>
 </html>
 `;
@@ -350,6 +454,7 @@ const server = http.createServer(async (req, res) => {
       };
       const file = await appendEvent(record);
       console.log(`${record.receivedAt}  ${record.event}=${record.value ?? "-"}  -> ${file}`);
+      noteTrainableEvent(record);
       send(res, 201, { ok: true, id: record.id, receivedAt: record.receivedAt, file });
       return;
     }
@@ -361,6 +466,49 @@ const server = http.createServer(async (req, res) => {
         dataDir: DATA_DIR,
         publicUrl: publicCollectUrl() || null,
         authRequired: AUTH_ENABLED,
+      });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/model/status") {
+      const status = await AutoTrain.readStatus(MODELS_DIR);
+      send(res, 200, {
+        ok: true,
+        autoTrain: autoTrainEnabled,
+        modelsDir: MODELS_DIR,
+        pendingLabeledEvents: labeledSinceTrain,
+        lastTrainAt: lastTrainAt ? new Date(lastTrainAt).toISOString() : null,
+        trainingBusy,
+        current: status,
+      });
+      return;
+    }
+
+    if (req.method === "GET" && (pathname === "/model/knn.json" || pathname === "/model/mlp.json")) {
+      const name = path.basename(pathname);
+      try {
+        const text = await fsp.readFile(path.join(MODELS_DIR, name), "utf8");
+        send(res, 200, text);
+      } catch (error) {
+        send(res, error.code === "ENOENT" ? 404 : 500, {
+          ok: false,
+          error: error.code === "ENOENT" ? "Model not found" : "Could not read model",
+        });
+      }
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/model/train") {
+      if (!isAuthorized(req)) {
+        requestLogin(res);
+        return;
+      }
+      const result = await runAutoTrainNow();
+      send(res, result.ok ? 200 : 409, {
+        ok: Boolean(result.ok),
+        reason: result.reason || null,
+        snapshot: result.snapshot || null,
+        counts: result.counts || null,
       });
       return;
     }
@@ -409,7 +557,15 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`PoseTrack collector listening on http://${HOST}:${PORT}`);
-  console.log(`POST ${COLLECT_PATH} (open) · GET /data (login required) · GET /health`);
+  console.log(
+    `POST ${COLLECT_PATH} (open) · GET /data (login required) · GET /health · ` +
+      `GET /model/status · GET /model/{knn,mlp}.json`,
+  );
+  console.log(
+    autoTrainEnabled
+      ? `Auto-train on: ${AUTO_TRAIN_MIN_SAMPLES} new labels → snapshots in ${path.join(MODELS_DIR, "snapshots")}`
+      : "Auto-train off (AUTO_TRAIN=0)",
+  );
   console.log(`Public POST URL: ${publicCollectUrl() || "not set in .env"}`);
   console.log(`Expose it with: cloudflared tunnel --url http://localhost:${PORT} (or ngrok http ${PORT})`);
 });

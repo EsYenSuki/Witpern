@@ -1,6 +1,7 @@
 # PoseTrack dot collector
 
-Tiny Node.js server (no npm install) that receives push-up dot events and writes them to JSON files.
+Tiny Node.js server (no npm install) that receives push-up dot events, writes them to JSON files and
+can automatically retrain the kNN/MLP models from the labeled events it receives.
 
 ## Run
 
@@ -99,6 +100,9 @@ login, while the page posts in the background with `fetch`.
 | `GET /data/dots-YYYY-MM-DD/<sessionId>.json` | Returns one session's events for a day |
 | `GET /data/dots-YYYY-MM-DD.json` | Returns the older all-sessions file for a day, if present |
 | `GET /health` | Health check |
+| `GET /model/status` | Latest auto-training snapshot and pending labeled-event count |
+| `GET /model/knn.json`, `GET /model/mlp.json` | Active model files, with CORS for cross-origin pages |
+| `POST /model/train` | Trigger a training run now (needs the data-page login if enabled) |
 
 ## What gets saved
 
@@ -110,9 +114,14 @@ each browser session has its own file per day. Events without a usable `sessionI
 Older `server/data/dots-YYYY-MM-DD.json` files are left in place and are still listed and served;
 new events are no longer added to them.
 
-The page sends exactly two events per push-up: `push_down` with `value: 1` when the bottom pose
-is reached, and `push_up` with `value: 1` when the top pose completes the rep. Both events carry
-the 33 MediaPipe dot positions plus calibration values and count state.
+The page sends two events per push-up (`push_down` / `push_up`, `value: 1`) plus a `dots` event for
+every stored dot frame (about 10/s), every **Capture dots** press (`source: "capture"`) and every
+manual **Capture UP / DOWN** press (`source: "training"`, with `label`), and each
+**Auto-label from heuristic** sample (`source: "training"`, `label`, `auto: true`). All events carry
+the 33 MediaPipe dot positions plus calibration values and count state. They also include `source`
+and `mode` (`heuristic`, `knn` or `mlp`) and `classifier: { source, pDown, valid }`, so you can tell
+which detector and which collection path produced each event. Older events without these fields
+still load normally.
 
 Example event:
 
@@ -125,6 +134,8 @@ Example event:
   "sessionId": "0e6d...",
   "sentAt": "2026-11-24T12:00:00.000Z",
   "repCount": 1,
+  "mode": "knn",
+  "classifier": { "source": "knn", "pDown": 0.98, "valid": true },
   "calibration": {
     "downAngle": 92.4,
     "upAngle": 158.1,
@@ -140,8 +151,47 @@ Example event:
 }
 ```
 
+## Automatic model training
+
+Enabled by default. After enough labeled events arrive, the server trains both classifiers in a
+child process (`tools/train_model.js`, no npm) and publishes the result.
+
+- **Training data:** `dots` events with `source: "training"` (manual captures and heuristic
+  auto-labels, using their `label`) and `push_down` / `push_up` rep events. Unlabeled `frame` events
+  are not used. Samples are deduplicated by pose, balanced across UP/DOWN and across sessions, then
+  mixed with the starter poses in `data/`.
+- **Snapshot:** each successful run writes `models/snapshots/<timestamp>/knn.json` and `mlp.json`,
+  where the timestamp is ISO with `:` and `.` replaced by `-`, for example
+  `2026-11-25T04-24-49-759Z`. Nothing in previous snapshots is overwritten.
+- **Publish:** those two files are atomically copied over `models/knn.json` and `models/mlp.json`,
+  the files the website fetches. `models/training-status.json` keeps the snapshot name, sample
+  counts and trainer log. Pages use `cache: "no-store"`, so refreshing picks up the new weights.
+- **Settings** (in `.env`, or as shell variables):
+
+  | Variable | Default | Meaning |
+  | --- | --- | --- |
+  | `AUTO_TRAIN` | `1` | `0` disables training entirely |
+  | `MODELS_DIR` | project `models/` | Folder to write snapshots and active models into |
+  | `AUTO_TRAIN_MIN_SAMPLES` | `40` | New labeled events before a run is considered |
+  | `AUTO_TRAIN_MIN_INTERVAL_MS` | `300000` | Minimum time between runs (5 min) |
+  | `AUTO_TRAIN_DEBOUNCE_MS` | `20000` | Quiet period after the last triggering event |
+  | `AUTO_TRAIN_MAX_SAMPLES` | `400` | Max raw samples used per run |
+  | `AUTO_TRAIN_VARIANTS` | `6` | Jittered variants generated per raw sample |
+  | `AUTO_TRAIN_EPOCHS` | `500` | MLP training epochs |
+
+- If the site is served from a different machine or folder, point `MODELS_DIR` at the folder the web
+  server serves, or sync it after each run. The collector also serves the active files at
+  `GET /model/knn.json` and `GET /model/mlp.json`.
+- `GET /model/status` reports whether training is enabled, how many labeled events are waiting and
+  the last published snapshot. `POST /model/train` forces a run (uses the data-page login when
+  configured).
+- Auto-labels can inherit the heuristic's blind spots. Keep manual captures in the mix, and run
+  `node tools/validate_model.js` on a snapshot before relying on it.
+
 ## Notes
 
+- Frame-level `dots` events add roughly 10 events/s while tracking, so daily JSON files grow much
+  faster than with rep events alone. Prune old `server/data/` files if needed.
 - CORS is open (`*`) so a page on `localhost` can post to the ngrok URL.
 - Request bodies are capped at 1 MB (`MAX_BODY_BYTES` to change).
-- Failed sends stay queued in the page (up to 50) and can be retried with **Retry queued**.
+- Failed sends stay queued in the page (up to 200) and can be retried with **Retry queued**.

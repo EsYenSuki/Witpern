@@ -17,7 +17,7 @@
         <h1>Push-up counter</h1>
         <p>
           The camera starts automatically. Keep your head, shoulders, arms, elbows, wrists and hips in view.
-          Go down (bend elbows) then push up (straighten arms) — reps are counted automatically using fixed angle and proximity thresholds.
+          Go down (bend elbows) then push up (straighten arms) — reps are counted automatically. Choose Heuristic, kNN or Tiny MLP detection mode in the Tracking panel.
         </p>
       </header>
 
@@ -56,7 +56,7 @@
 
           <div class="pose-meter">
             <div class="pose-meter-head">
-              <span class="pose-meter-label">Down probability</span>
+              <span class="pose-meter-label" id="downProbabilityLabel">Down probability</span>
               <output class="pose-meter-value" id="downProbabilityValue">0%</output>
             </div>
             <div
@@ -70,7 +70,7 @@
             >
               <div class="pose-meter-fill" id="downProbabilityFill"></div>
             </div>
-            <div class="pose-meter-scale">
+            <div class="pose-meter-scale" id="poseMeterScale">
               <span>UP ≥152°</span>
               <span>DOWN ≤125°</span>
             </div>
@@ -93,6 +93,16 @@
             <span class="badge">33 landmarks</span>
           </div>
           <p class="muted">Elbow angles and wrist-to-ear proximity are drawn live on the video overlay.</p>
+
+          <div class="control mode-control">
+            <label>Detection mode</label>
+            <div class="mode-group" role="group" aria-label="Phase detection mode">
+              <button class="mode-btn active" id="modeHeuristicBtn" type="button" data-mode="heuristic" aria-pressed="true">Heuristic</button>
+              <button class="mode-btn" id="modeKnnBtn" type="button" data-mode="knn" aria-pressed="false">kNN</button>
+              <button class="mode-btn" id="modeMlpBtn" type="button" data-mode="mlp" aria-pressed="false">Tiny MLP</button>
+            </div>
+            <p class="capture-note" id="detectionModeNote">Active: Heuristic · no model needed</p>
+          </div>
 
           <div class="control">
             <label for="confidence">
@@ -150,10 +160,28 @@
                 <option value="latest">Download: Latest dots</option>
                 <option value="captured">Download: Captured dots</option>
                 <option value="recent">Download: Recent dot frames</option>
+                <option value="training">Download: Training samples</option>
               </select>
               <button class="mini-btn" id="exportDataBtn" type="button">Export</button>
               <button class="mini-btn" id="importDataBtn" type="button">Import</button>
               <input id="importFile" type="file" accept="application/json,.json" hidden />
+            </div>
+            <div class="training-block">
+              <p class="training-title">Training samples</p>
+              <div class="data-actions">
+                <button class="mini-btn" id="captureDownBtn" type="button">Capture DOWN</button>
+                <button class="mini-btn" id="captureUpBtn" type="button">Capture UP</button>
+              </div>
+              <label class="toggle">
+                <input id="autoLabel" type="checkbox" />
+                <span>Auto-label from heuristic</span>
+              </label>
+              <p class="capture-note" id="trainingCount">0 samples · UP 0 · DOWN 0</p>
+              <div class="data-actions">
+                <button class="mini-btn" id="importModelBtn" type="button">Load model</button>
+                <button class="mini-btn" id="resetModelsBtn" type="button">Use bundled models</button>
+                <input id="importModelFile" type="file" accept="application/json,.json" hidden />
+              </div>
             </div>
             <p class="capture-note" id="captureNote">No dot snapshots captured yet.</p>
             <div class="capture-list" id="captureList" hidden></div>
@@ -209,6 +237,7 @@
       src="https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/pose.js"
       crossorigin="anonymous"
     ></script>
+    <script src="classifiers.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

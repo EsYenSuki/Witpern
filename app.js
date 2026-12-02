@@ -8,8 +8,29 @@ const CAPTURE_DOTS_LIMIT = 20;
 const EXPORT_FORMAT = "posetrack-pushup";
 const SEND_FORMAT = "posetrack-dot-events";
 const SEND_TIMEOUT_MS = 8000;
-const SEND_PENDING_LIMIT = 50;
+const SEND_PENDING_LIMIT = 200;
+const DOT_EVENT = "dots";
+const EVENT_SOURCE_FRAME = "frame";
+const EVENT_SOURCE_CAPTURE = "capture";
+const EVENT_SOURCE_TRAINING = "training";
 const SEND_SETTINGS_KEY = "posetrack.send";
+const MODE_SETTINGS_KEY = "posetrack.mode";
+const MODEL_SETTINGS_PREFIX = "posetrack.model.";
+const MODE_HEURISTIC = "heuristic";
+const MODE_KNN = "knn";
+const MODE_MLP = "mlp";
+const MODE_IDS = [MODE_HEURISTIC, MODE_KNN, MODE_MLP];
+const MODE_LABELS = {
+  [MODE_HEURISTIC]: "Heuristic",
+  [MODE_KNN]: "kNN",
+  [MODE_MLP]: "Tiny MLP",
+};
+const TRAINING_SAMPLE_LIMIT = 600;
+const AUTO_LABEL_INTERVAL_MS = 150;
+const ML_DOWN_THRESHOLD = 0.65;
+const ML_UP_THRESHOLD = 0.35;
+const KNN_MODEL_FORMAT = "posetrack-knn";
+const MLP_MODEL_FORMAT = "posetrack-mlp";
 
 // Fixed counting thresholds (aspect-ratio corrected pixel space; works across front, 45°, and side views).
 // Elbow angle (shoulder–elbow–wrist) zones.
@@ -76,8 +97,16 @@ const state = {
   lastLandmarks: [],
   landmarkHistory: [],
   landmarkFrame: 0,
+  pendingFrameSend: false,
   capturedDots: [],
   captureId: 0,
+  mode: MODE_HEURISTIC,
+  classifiers: { knn: null, mlp: null },
+  modelInfo: { knn: "not loaded", mlp: "not loaded" },
+  trainingSamples: [],
+  trainingId: 0,
+  autoLabel: false,
+  lastAutoLabelAt: 0,
   sender: {
     enabled: false,
     endpoint: "",
@@ -111,6 +140,10 @@ const state = {
     rightAngle: null,
     armLength: 0,
     trackedArms: "",
+    pDown: 0,
+    smoothPDown: null,
+    source: MODE_HEURISTIC,
+    classifierValid: true,
   },
 };
 
@@ -123,6 +156,10 @@ async function init() {
   cacheElements();
   bindEvents();
   restoreSendSettings();
+  await loadModels();
+  restoreDetectionSettings();
+  updateModeUI();
+  updateTrainingNote();
 
   // Lower default slider from 50% to 35% so prone push-up tracking doesn't drop out on startup.
   if (els.confidence && Number(els.confidence.value) === 50) {
@@ -172,8 +209,10 @@ function cacheElements() {
   els.videoWrap = document.getElementById("videoWrap");
   els.video = document.getElementById("video");
   els.overlay = document.getElementById("overlay");
+  els.downProbabilityLabel = document.getElementById("downProbabilityLabel");
   els.downProbabilityValue = document.getElementById("downProbabilityValue");
   els.downProbabilityTrack = document.getElementById("downProbabilityTrack");
+  els.poseMeterScale = document.getElementById("poseMeterScale");
   els.downProbabilityFill = document.getElementById("downProbabilityFill");
   els.placeholder = document.getElementById("placeholder");
   els.placeholderTitle = document.getElementById("placeholderTitle");
@@ -202,6 +241,15 @@ function cacheElements() {
   els.repCount = document.getElementById("repCount");
   els.cameraHint = document.getElementById("cameraHint");
   els.captureDotsBtn = document.getElementById("captureDotsBtn");
+  els.captureUpBtn = document.getElementById("captureUpBtn");
+  els.captureDownBtn = document.getElementById("captureDownBtn");
+  els.autoLabel = document.getElementById("autoLabel");
+  els.trainingCount = document.getElementById("trainingCount");
+  els.importModelBtn = document.getElementById("importModelBtn");
+  els.resetModelsBtn = document.getElementById("resetModelsBtn");
+  els.importModelFile = document.getElementById("importModelFile");
+  els.detectionModeNote = document.getElementById("detectionModeNote");
+  els.modeButtons = Array.from(document.querySelectorAll("[data-mode]"));
   els.exportChoice = document.getElementById("exportChoice");
   els.exportDataBtn = document.getElementById("exportDataBtn");
   els.importDataBtn = document.getElementById("importDataBtn");
@@ -223,6 +271,24 @@ function cacheElements() {
 
 function bindEvents() {
   els.captureDotsBtn.addEventListener("click", captureDots);
+  els.captureUpBtn.addEventListener("click", () => captureTrainingSample("up"));
+  els.captureDownBtn.addEventListener("click", () => captureTrainingSample("down"));
+  els.autoLabel.addEventListener("change", () => {
+    state.autoLabel = els.autoLabel.checked;
+    state.lastAutoLabelAt = 0;
+    try {
+      localStorage.setItem("posetrack.autoLabel", state.autoLabel ? "1" : "0");
+    } catch {
+      // Storage may be disabled; the toggle still applies for this session.
+    }
+    setMessage(`Auto-label ${state.autoLabel ? "on" : "off"}.`, "success");
+  });
+  els.importModelBtn.addEventListener("click", () => els.importModelFile.click());
+  els.resetModelsBtn.addEventListener("click", resetModels);
+  els.importModelFile.addEventListener("change", handleImportModel);
+  for (const button of els.modeButtons) {
+    button.addEventListener("click", () => setMode(button.dataset.mode));
+  }
   els.exportDataBtn.addEventListener("click", exportData);
   els.importDataBtn.addEventListener("click", () => els.importFile.click());
   els.importFile.addEventListener("change", handleImportFile);
@@ -269,6 +335,249 @@ function bindEvents() {
   els.sendEnabled.addEventListener("change", () => saveSendSettings({ strictToggle: true }));
   els.sendTestBtn.addEventListener("click", testSend);
   els.sendRetryBtn.addEventListener("click", flushPendingEvents);
+}
+
+async function loadModels() {
+  const api = window.PoseClassifiers;
+  if (!api) {
+    state.modelInfo.knn = "classifier module missing";
+    state.modelInfo.mlp = "classifier module missing";
+    return;
+  }
+
+  for (const type of [MODE_KNN, MODE_MLP]) {
+    let raw = null;
+    try {
+      raw = localStorage.getItem(MODEL_SETTINGS_PREFIX + type);
+    } catch {
+      // Storage may be disabled; the bundled model file still works.
+    }
+    if (!raw) {
+      try {
+        const response = await fetch(`models/${type}.json`, { cache: "no-store" });
+        if (response.ok) raw = await response.text();
+      } catch {
+        // Opening index.html via file:// blocks fetch; heuristic mode still works.
+      }
+    }
+    if (!raw) {
+      state.modelInfo[type] = "no model file";
+      continue;
+    }
+
+    try {
+      const parsed = JSON.parse(raw);
+      const expectedFormat = type === MODE_KNN ? KNN_MODEL_FORMAT : MLP_MODEL_FORMAT;
+      if (parsed.format !== expectedFormat) throw new Error("wrong model format");
+      state.classifiers[type] =
+        type === MODE_KNN ? api.createKnn(parsed) : api.createMlp(parsed);
+      const trainedAt =
+        typeof parsed.trainedAt === "string" && parsed.trainedAt.length >= 10
+          ? parsed.trainedAt.slice(0, 10)
+          : "unknown date";
+      state.modelInfo[type] = `loaded ${trainedAt}`;
+    } catch (error) {
+      state.classifiers[type] = null;
+      state.modelInfo[type] = `invalid: ${error.message || error}`;
+    }
+  }
+}
+
+function restoreDetectionSettings() {
+  try {
+    if (els.autoLabel) {
+      els.autoLabel.checked = localStorage.getItem("posetrack.autoLabel") === "1";
+    }
+  } catch {
+    // Storage may be disabled; use the UI default.
+  }
+  state.autoLabel = Boolean(els.autoLabel && els.autoLabel.checked);
+
+  let saved = MODE_HEURISTIC;
+  try {
+    saved = localStorage.getItem(MODE_SETTINGS_KEY) || MODE_HEURISTIC;
+  } catch {
+    // Storage may be disabled; use the default mode.
+  }
+  setMode(MODE_IDS.includes(saved) ? saved : MODE_HEURISTIC, { announce: false });
+}
+
+function setMode(mode, { announce = true } = {}) {
+  const requested = MODE_IDS.includes(mode) ? mode : MODE_HEURISTIC;
+  const unavailable = requested !== MODE_HEURISTIC && !state.classifiers[requested];
+  const active = unavailable ? MODE_HEURISTIC : requested;
+
+  state.mode = active;
+  try {
+    localStorage.setItem(MODE_SETTINGS_KEY, active);
+  } catch {
+    // Mode still applies for this session.
+  }
+
+  updateModeUI();
+  resetPhaseForModeSwitch();
+
+  if (announce) {
+    if (unavailable) {
+      setMessage(`${MODE_LABELS[requested]} model unavailable — using Heuristic mode.`, "warn");
+    } else {
+      setMessage(`Detection mode: ${MODE_LABELS[active]}.`, "success");
+    }
+  }
+}
+
+function updateModeUI() {
+  for (const button of els.modeButtons || []) {
+    const id = button.dataset.mode;
+    const active = id === state.mode;
+    const missing = id !== MODE_HEURISTIC && !state.classifiers[id];
+    button.classList.toggle("active", active);
+    button.classList.toggle("unavailable", missing);
+    button.setAttribute("aria-pressed", String(active));
+    button.title = `${MODE_LABELS[id] || id} · ${state.modelInfo[id] || "no model needed"}`;
+  }
+  if (els.detectionModeNote) {
+    els.detectionModeNote.textContent =
+      state.mode === MODE_HEURISTIC
+        ? "Active: Heuristic · no model needed"
+        : `Active: ${MODE_LABELS[state.mode]} · ${state.modelInfo[state.mode]}`;
+  }
+  if (els.downProbabilityLabel) {
+    els.downProbabilityLabel.textContent =
+      state.mode === MODE_HEURISTIC
+        ? "Down probability"
+        : `Down probability · ${MODE_LABELS[state.mode]}`;
+  }
+  if (els.poseMeterScale) els.poseMeterScale.hidden = state.mode !== MODE_HEURISTIC;
+}
+
+function resetPhaseForModeSwitch() {
+  const pushup = state.pushup;
+  pushup.armed = false;
+  pushup.downSince = 0;
+  pushup.upSince = 0;
+  pushup.lastRepAt = 0;
+  pushup.invalidFrames = 0;
+  pushup.invalidSince = 0;
+  pushup.lastValidAt = 0;
+  pushup.lastHipValidAt = 0;
+  pushup.refScale = 0;
+  pushup.smoothAngle = null;
+  pushup.smoothProx = null;
+  pushup.smoothPDown = null;
+  pushup.avgAngle = null;
+  pushup.prox = null;
+  pushup.isDown = false;
+  pushup.isUp = false;
+  pushup.mirrorOk = false;
+  pushup.handsBelow = false;
+  pushup.leftAngle = null;
+  pushup.rightAngle = null;
+  pushup.trackedArms = "";
+  pushup.pDown = 0;
+  pushup.source = state.mode;
+  pushup.classifierValid = true;
+  state.downProbability = 0;
+  state.downProbabilityAt = 0;
+  setDownProbability(0);
+}
+
+async function handleImportModel(event) {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const type =
+      parsed.format === KNN_MODEL_FORMAT
+        ? MODE_KNN
+        : parsed.format === MLP_MODEL_FORMAT
+          ? MODE_MLP
+          : null;
+    if (!type) throw new Error("Not a PoseTrack model file.");
+
+    const api = window.PoseClassifiers;
+    if (!api) throw new Error("Classifier module did not load.");
+    const classifier =
+      type === MODE_KNN ? api.createKnn(parsed) : api.createMlp(parsed);
+
+    state.classifiers[type] = classifier;
+    state.modelInfo[type] = `imported ${file.name}`;
+    try {
+      localStorage.setItem(MODEL_SETTINGS_PREFIX + type, text);
+    } catch {
+      state.modelInfo[type] += " (session only)";
+    }
+    updateModeUI();
+    setMessage(`${MODE_LABELS[type]} model loaded from ${file.name}.`, "success");
+  } catch (error) {
+    setMessage(`Model import failed: ${error.message || error}`, "error");
+  } finally {
+    els.importModelFile.value = "";
+  }
+}
+
+async function resetModels() {
+  for (const type of [MODE_KNN, MODE_MLP]) {
+    try {
+      localStorage.removeItem(MODEL_SETTINGS_PREFIX + type);
+    } catch {
+      // Storage may be disabled; nothing to clear.
+    }
+  }
+  await loadModels();
+  updateModeUI();
+  setMode(state.mode, { announce: false });
+  setMessage("Bundled models restored.", "success");
+}
+
+function addTrainingSample(label, points, { send = true, auto = false } = {}) {
+  if (!state.lastLandmarks.length) return false;
+
+  state.trainingId += 1;
+  state.trainingSamples.push({
+    id: state.trainingId,
+    label,
+    capturedAt: new Date().toISOString(),
+    frame: state.landmarkFrame,
+    points: Array.isArray(points) ? points.map(copyLandmark) : state.lastLandmarks.map(copyLandmark),
+  });
+  while (state.trainingSamples.length > TRAINING_SAMPLE_LIMIT) {
+    state.trainingSamples.shift();
+  }
+  if (send) {
+    sendDotsEvent(EVENT_SOURCE_TRAINING, { label, captureId: state.trainingId, auto });
+  }
+  updateTrainingNote();
+  return true;
+}
+
+function captureTrainingSample(label) {
+  if (addTrainingSample(label)) {
+    setMessage(`Captured ${label.toUpperCase()} sample — ${state.trainingSamples.length} total.`, "success");
+  } else {
+    setMessage("No dot positions captured yet — wait for the body to be detected.", "warn");
+  }
+}
+
+function updateTrainingNote() {
+  if (!els.trainingCount) return;
+  const down = state.trainingSamples.filter((sample) => sample.label === "down").length;
+  const up = state.trainingSamples.length - down;
+  els.trainingCount.textContent = `${state.trainingSamples.length} samples · UP ${up} · DOWN ${down}`;
+}
+
+function maybeAutoLabel(landmarks, metrics, phase) {
+  if (!state.autoLabel || state.mode !== MODE_HEURISTIC) return;
+  if (phase.source !== MODE_HEURISTIC || !metrics.inPushupPose) return;
+  if (!phase.down && !phase.up) return;
+
+  const now = performance.now();
+  if (state.lastAutoLabelAt && now - state.lastAutoLabelAt < AUTO_LABEL_INTERVAL_MS) return;
+  state.lastAutoLabelAt = now;
+  // Send it as a labeled training event so the collector can retrain from it.
+  addTrainingSample(phase.down ? "down" : "up", landmarks, { auto: true });
 }
 
 function stopStreamTracks(stream) {
@@ -474,10 +783,11 @@ function onResults(results) {
 
   if (!hasBody) {
     clearOverlay();
+    state.pendingFrameSend = false;
     els.landmarkCount.textContent = "0";
     setTrackingStatus("No body found", "searching");
-    updateDownProbability(null, now);
-    updatePushupCounter(null, now);
+    updateDownProbability(null, now, null);
+    updatePushupCounter(null, now, null);
     return;
   }
 
@@ -492,8 +802,15 @@ function onResults(results) {
   storeLandmarks(landmarks);
 
   const metrics = getPushupMetrics(landmarks, now);
-  updateDownProbability(metrics, now);
-  updatePushupCounter(metrics, now);
+  const phase = preparePhase(landmarks, metrics, now);
+  updateDownProbability(metrics, now, phase);
+  updatePushupCounter(metrics, now, phase);
+
+  // Send the stored frame after classification so mode/metrics match the dots.
+  if (state.pendingFrameSend) {
+    state.pendingFrameSend = false;
+    sendDotsEvent(EVENT_SOURCE_FRAME);
+  }
 
   if (metrics && els.showSkeleton.checked) {
     drawThresholdGuides(landmarks, metrics);
@@ -510,6 +827,7 @@ function storeLandmarks(landmarks) {
   while (state.landmarkHistory.length > LANDMARK_HISTORY_LIMIT) {
     state.landmarkHistory.shift();
   }
+  state.pendingFrameSend = true;
 }
 
 function captureDots() {
@@ -531,6 +849,7 @@ function captureDots() {
     state.capturedDots.shift();
   }
 
+  sendDotsEvent(EVENT_SOURCE_CAPTURE, { captureId: state.captureId });
   updateCaptureNote();
   setMessage(`Captured ${state.lastLandmarks.length} dot positions.`, "success");
 }
@@ -731,11 +1050,18 @@ function buildSendEvent(event) {
     version: 1,
     event,
     value: 1,
+    source: "phase",
     eventId: `${sender.sessionId}-${sender.eventSeq}`,
     sessionId: sender.sessionId,
     sentAt: new Date().toISOString(),
     frame: state.landmarkFrame,
     repCount: pushup.count,
+    mode: state.mode,
+    classifier: {
+      source: pushup.source,
+      pDown: sendableNumber(pushup.pDown),
+      valid: pushup.classifierValid,
+    },
     calibration: {
       phase: pushup.phase,
       upAngleMin: UP_ANGLE_MIN,
@@ -763,6 +1089,19 @@ function buildSendEvent(event) {
 function sendDotEvent(event) {
   if (!isSendReady()) return;
   queueSendEvent(buildSendEvent(event));
+  void flushPendingEvents();
+}
+
+/** Send the current 33 dots as a standalone frame/capture event. */
+function sendDotsEvent(source, details = {}) {
+  if (!isSendReady()) return;
+
+  const event = buildSendEvent(DOT_EVENT);
+  event.source = source;
+  if (details.label) event.label = details.label;
+  if (details.auto) event.auto = true;
+  if (Number.isFinite(details.captureId)) event.captureId = details.captureId;
+  queueSendEvent(event);
   void flushPendingEvents();
 }
 
@@ -816,7 +1155,11 @@ async function flushPendingEvents() {
         break;
       }
       sender.pending.shift();
-      updateSendStatus(`Sent ${next.event} = 1 · ${new Date().toLocaleTimeString()}`, "success");
+      const sentLabel =
+        next.event === DOT_EVENT
+          ? `Sent dots (${next.source}, frame ${next.frame})`
+          : `Sent ${next.event} = 1`;
+      updateSendStatus(`${sentLabel} · ${new Date().toLocaleTimeString()}`, "success");
     }
   } finally {
     sender.sending = false;
@@ -934,8 +1277,16 @@ function drawThresholdGuides(landmarks, metrics) {
   const displayProx =
     metrics.inPushupPose && pushup.prox != null ? pushup.prox : metrics.prox;
 
+  const useClassifier = state.mode !== MODE_HEURISTIC && pushup.source !== MODE_HEURISTIC;
+  const classifierColor = () => {
+    if (pushup.pDown >= ML_DOWN_THRESHOLD) return "#a3e635";
+    if (pushup.pDown <= ML_UP_THRESHOLD) return "#22d3ee";
+    return "#fbbf24";
+  };
+
   const angleColor = (a) => {
     if (!metrics.inPushupPose) return "#94a3b8";
+    if (useClassifier) return classifierColor();
     if (pushup.isDown || a <= DOWN_ANGLE_MAX) return "#a3e635";
     if (pushup.isUp || a >= UP_ANGLE_MIN) return "#22d3ee";
     return "#fbbf24";
@@ -943,15 +1294,19 @@ function drawThresholdGuides(landmarks, metrics) {
 
   const anglePassed = (a) =>
     metrics.inPushupPose &&
-    (pushup.isDown || pushup.isUp || a <= DOWN_ANGLE_MAX || a >= UP_ANGLE_MIN);
+    (useClassifier
+      ? pushup.pDown >= ML_DOWN_THRESHOLD || pushup.pDown <= ML_UP_THRESHOLD
+      : pushup.isDown || pushup.isUp || a <= DOWN_ANGLE_MAX || a >= UP_ANGLE_MIN);
 
   const proxColor = !metrics.inPushupPose
     ? "#94a3b8"
-    : pushup.isDown || (displayProx != null && displayProx <= PROX_DOWN_MAX)
-      ? "#a3e635"
-      : pushup.isUp || (displayProx != null && displayProx >= PROX_UP_MIN)
-        ? "#22d3ee"
-        : "#fbbf24";
+    : useClassifier
+      ? classifierColor()
+      : pushup.isDown || (displayProx != null && displayProx <= PROX_DOWN_MAX)
+        ? "#a3e635"
+        : pushup.isUp || (displayProx != null && displayProx >= PROX_UP_MIN)
+          ? "#22d3ee"
+          : "#fbbf24";
 
   const arms = [
     {
@@ -1069,9 +1424,12 @@ function drawThresholdGuides(landmarks, metrics) {
           : "L+R –"
         : `${metrics.trackedArms} 1-arm`;
     const poseTag = metrics.inPushupPose ? modeTag : "not in pose";
+    const detectorTag = useClassifier
+      ? `${MODE_LABELS[state.mode]} ${Math.round(pushup.pDown * 100)}% · ${poseTag}`
+      : poseTag;
     drawReadableText(
       ctx,
-      `prox ${displayProx != null ? displayProx.toFixed(2) : "--"} · ${poseTag}`,
+      `prox ${displayProx != null ? displayProx.toFixed(2) : "--"} · ${detectorTag}`,
       head.x * width,
       head.y * height - Math.max(12, width * 0.014),
       width,
@@ -1160,6 +1518,10 @@ function resetPushupState(count = 0) {
   pushup.refScale = 0;
   pushup.smoothAngle = null;
   pushup.smoothProx = null;
+  pushup.smoothPDown = null;
+  pushup.pDown = 0;
+  pushup.source = state.mode;
+  pushup.classifierValid = true;
   pushup.avgAngle = null;
   pushup.prox = null;
   pushup.isDown = false;
@@ -1185,7 +1547,9 @@ function resetPushup() {
 
   updateCounterUI();
   els.armValues.textContent =
-    `DOWN ≤${DOWN_ANGLE_MAX}° · UP ≥${UP_ANGLE_MIN}° · prox ≤${PROX_DOWN_MAX} / ≥${PROX_UP_MIN}`;
+    state.mode === MODE_HEURISTIC
+      ? `DOWN ≤${DOWN_ANGLE_MAX}° · UP ≥${UP_ANGLE_MIN}° · prox ≤${PROX_DOWN_MAX} / ≥${PROX_UP_MIN}`
+      : `${MODE_LABELS[state.mode]} · DOWN ≥${Math.round(ML_DOWN_THRESHOLD * 100)}% · UP ≤${Math.round(ML_UP_THRESHOLD * 100)}%`;
   setPosePrompt(null);
   setCounterStatus("Get into push-up pose and start counting.", "idle");
 }
@@ -1194,70 +1558,10 @@ function formatAngle(value) {
   return value != null ? `${Math.round(value)}°` : "--";
 }
 
-function updatePushupCounter(metrics, now) {
+function heuristicPhase(metrics) {
   const pushup = state.pushup;
-
-  if (pushup.phase !== "counting") return;
-
-  // Time-based grace period: preserve armed rep state through brief occlusions/dropouts.
-  if (!metrics || !metrics.inPushupPose) {
-    pushup.invalidFrames += 1;
-    pushup.isDown = false;
-    pushup.isUp = false;
-    if (!pushup.invalidSince) pushup.invalidSince = now;
-
-    if (now - pushup.invalidSince > GRACE_MS) {
-      pushup.armed = false;
-      pushup.downSince = 0;
-      pushup.upSince = 0;
-      pushup.refScale = 0;
-      pushup.smoothAngle = null;
-      pushup.smoothProx = null;
-      pushup.avgAngle = null;
-      pushup.prox = null;
-      pushup.leftAngle = null;
-      pushup.rightAngle = null;
-      pushup.trackedArms = "";
-
-      if (metrics && metrics.reason) {
-        els.armValues.textContent =
-          `Elbow ${formatAngle(metrics.leftAngle)}/${formatAngle(metrics.rightAngle)} · prox ${metrics.prox.toFixed(2)}`;
-        setCounterStatus(metrics.reason, "warn");
-      } else {
-        els.armValues.textContent = "Waiting for push-up pose…";
-        setCounterStatus("Waiting for push-up pose — keep head, arms and hips in view.", "warn");
-      }
-    }
-    return;
-  }
-
-  const dt = pushup.lastValidAt ? Math.min(250, Math.max(1, now - pushup.lastValidAt)) : 33;
-  pushup.lastValidAt = now;
-  pushup.invalidFrames = 0;
-  pushup.invalidSince = 0;
-
-  // FPS-independent EMA smoothing to filter landmark jitter without lagging on slower mobile cameras.
-  const alpha = 1 - Math.exp(-dt / SMOOTH_TAU_MS);
-  pushup.smoothAngle =
-    pushup.smoothAngle == null
-      ? metrics.avgAngle
-      : pushup.smoothAngle + alpha * (metrics.avgAngle - pushup.smoothAngle);
-  pushup.smoothProx =
-    pushup.smoothProx == null
-      ? metrics.prox
-      : pushup.smoothProx + alpha * (metrics.prox - pushup.smoothProx);
-
   const avgAngle = pushup.smoothAngle;
   const prox = pushup.smoothProx;
-
-  pushup.armLength = metrics.armLength;
-  pushup.leftAngle = metrics.leftAngle;
-  pushup.rightAngle = metrics.rightAngle;
-  pushup.avgAngle = avgAngle;
-  pushup.prox = prox;
-  pushup.mirrorOk = metrics.mirrorOk;
-  pushup.handsBelow = metrics.handsBelow;
-  pushup.trackedArms = metrics.trackedArms;
 
   // Mutually exclusive DOWN and UP conditions with clean hysteresis:
   // - Standard push-up: bent elbows + lowered body
@@ -1276,12 +1580,155 @@ function updatePushupCounter(metrics, now) {
     ((avgAngle >= UP_ANGLE_MIN && prox >= PROX_UP_MIN) ||
       (avgAngle >= 162 && prox >= 1.0));
 
-  pushup.isDown = down;
-  pushup.isUp = up;
+  // Keep the original bar calculation: unsmoothed angle, 0% at UP, 100% at DOWN.
+  const rawAngle = metrics.avgAngle;
+  const pDown =
+    Number.isFinite(rawAngle)
+      ? Math.min(1, Math.max(0, (UP_ANGLE_MIN - rawAngle) / (UP_ANGLE_MIN - DOWN_ANGLE_MAX)))
+      : 0;
 
+  return { down, up, pDown, source: MODE_HEURISTIC, valid: true, fallback: false };
+}
+
+function classifyPhase(landmarks, metrics, dt) {
+  const phase = heuristicPhase(metrics);
+  if (state.mode === MODE_HEURISTIC) return phase;
+
+  const api = window.PoseClassifiers;
+  const classifier = state.classifiers[state.mode];
+  if (!api || !classifier) return { ...phase, fallback: true, valid: false };
+
+  const features = api.extractFeatures(landmarks);
+  if (!features) return { ...phase, fallback: true, classifierValid: false, valid: false };
+
+  let result;
+  try {
+    result = classifier.predict(features);
+  } catch {
+    return { ...phase, fallback: true, classifierValid: false, valid: false };
+  }
+
+  const raw = Number.isFinite(result.pDown) ? result.pDown : 0.5;
+  if (result.valid === false) {
+    return { ...phase, pDown: raw, fallback: true, classifierValid: false, valid: false };
+  }
+
+  // Same EMA time constant as the heuristic, so probability behaves alike at any FPS.
+  const alpha = state.pushup.smoothPDown == null ? 1 : 1 - Math.exp(-dt / SMOOTH_TAU_MS);
+  state.pushup.smoothPDown =
+    state.pushup.smoothPDown == null ? raw : state.pushup.smoothPDown + alpha * (raw - state.pushup.smoothPDown);
+  const pDown = state.pushup.smoothPDown;
+
+  return {
+    down: pDown >= ML_DOWN_THRESHOLD,
+    up: pDown <= ML_UP_THRESHOLD,
+    pDown,
+    source: state.mode,
+    valid: true,
+    fallback: false,
+  };
+}
+
+function preparePhase(landmarks, metrics, now) {
+  const pushup = state.pushup;
+  if (!metrics || !metrics.inPushupPose || pushup.phase !== "counting") return null;
+
+  // Time-based grace period bookkeeping stays in updatePushupCounter for invalid frames.
+  const dt = pushup.lastValidAt ? Math.min(250, Math.max(1, now - pushup.lastValidAt)) : 33;
+  pushup.lastValidAt = now;
+  pushup.invalidFrames = 0;
+  pushup.invalidSince = 0;
+
+  // FPS-independent EMA smoothing to filter landmark jitter without lagging on slower mobile cameras.
+  const alpha = 1 - Math.exp(-dt / SMOOTH_TAU_MS);
+  pushup.smoothAngle =
+    pushup.smoothAngle == null
+      ? metrics.avgAngle
+      : pushup.smoothAngle + alpha * (metrics.avgAngle - pushup.smoothAngle);
+  pushup.smoothProx =
+    pushup.smoothProx == null
+      ? metrics.prox
+      : pushup.smoothProx + alpha * (metrics.prox - pushup.smoothProx);
+
+  pushup.armLength = metrics.armLength;
+  pushup.leftAngle = metrics.leftAngle;
+  pushup.rightAngle = metrics.rightAngle;
+  pushup.avgAngle = pushup.smoothAngle;
+  pushup.prox = pushup.smoothProx;
+  pushup.mirrorOk = metrics.mirrorOk;
+  pushup.handsBelow = metrics.handsBelow;
+  pushup.trackedArms = metrics.trackedArms;
+
+  const phase = classifyPhase(landmarks, metrics, dt);
+  pushup.isDown = phase.down;
+  pushup.isUp = phase.up;
+  pushup.pDown = phase.pDown;
+  pushup.source = phase.source;
+  pushup.classifierValid = phase.valid !== false;
+
+  updateArmValuesText(phase);
+  maybeAutoLabel(landmarks, metrics, phase);
+  return phase;
+}
+
+function updateArmValuesText(phase) {
+  const pushup = state.pushup;
+  const base =
+    `Elbow ${formatAngle(pushup.leftAngle)}/${formatAngle(pushup.rightAngle)} (avg ${Math.round(pushup.avgAngle)}°) · ` +
+    `prox ${pushup.prox.toFixed(2)}`;
+
+  if (state.mode === MODE_HEURISTIC && phase.source === MODE_HEURISTIC) {
+    els.armValues.textContent = `${base} · ${pushup.trackedArms} · ${pushup.armed ? "armed ✓" : "armed –"}`;
+    return;
+  }
+
+  const status = phase.valid
+    ? `${Math.round(pushup.pDown * 100)}%`
+    : `fallback · ${Math.round(pushup.pDown * 100)}%`;
   els.armValues.textContent =
-    `Elbow ${formatAngle(metrics.leftAngle)}/${formatAngle(metrics.rightAngle)} (avg ${Math.round(avgAngle)}°) · ` +
-    `prox ${prox.toFixed(2)} · ${metrics.trackedArms} · ${pushup.armed ? "armed ✓" : "armed –"}`;
+    `${base} · ${MODE_LABELS[state.mode]} ${status} · ${pushup.trackedArms} · ${pushup.armed ? "armed ✓" : "armed –"}`;
+}
+
+function updatePushupCounter(metrics, now, phase) {
+  const pushup = state.pushup;
+
+  if (pushup.phase !== "counting") return;
+
+  // Time-based grace period: preserve armed rep state through brief occlusions/dropouts.
+  if (!metrics || !metrics.inPushupPose || !phase) {
+    pushup.invalidFrames += 1;
+    pushup.isDown = false;
+    pushup.isUp = false;
+    if (!pushup.invalidSince) pushup.invalidSince = now;
+
+    if (now - pushup.invalidSince > GRACE_MS) {
+      pushup.armed = false;
+      pushup.downSince = 0;
+      pushup.upSince = 0;
+      pushup.refScale = 0;
+      pushup.smoothAngle = null;
+      pushup.smoothProx = null;
+      pushup.smoothPDown = null;
+      pushup.avgAngle = null;
+      pushup.prox = null;
+      pushup.leftAngle = null;
+      pushup.rightAngle = null;
+      pushup.trackedArms = "";
+
+      if (metrics && metrics.reason) {
+        els.armValues.textContent =
+          `Elbow ${formatAngle(metrics.leftAngle)}/${formatAngle(metrics.rightAngle)} · prox ${metrics.prox.toFixed(2)}`;
+        setCounterStatus(metrics.reason, "warn");
+      } else {
+        els.armValues.textContent = "Waiting for push-up pose…";
+        setCounterStatus("Waiting for push-up pose — keep head, arms and hips in view.", "warn");
+      }
+    }
+    return;
+  }
+
+  const down = phase.down;
+  const up = phase.up;
 
   // Arm the rep at the bottom.
   if (down) {
@@ -1599,6 +2046,10 @@ function buildExportData(choice) {
     data.recentDots = state.landmarkHistory;
   }
 
+  if (choice === "all" || choice === "training") {
+    data.trainingSamples = state.trainingSamples;
+  }
+
   return data;
 }
 
@@ -1648,7 +2099,9 @@ function applyImportedData(data) {
   resetPushupState(importedCount);
 
   els.armValues.textContent =
-    `DOWN ≤${DOWN_ANGLE_MAX}° · UP ≥${UP_ANGLE_MIN}° · prox ≤${PROX_DOWN_MAX} / ≥${PROX_UP_MIN}`;
+    state.mode === MODE_HEURISTIC
+      ? `DOWN ≤${DOWN_ANGLE_MAX}° · UP ≥${UP_ANGLE_MIN}° · prox ≤${PROX_DOWN_MAX} / ≥${PROX_UP_MIN}`
+      : `${MODE_LABELS[state.mode]} · DOWN ≥${Math.round(ML_DOWN_THRESHOLD * 100)}% · UP ≤${Math.round(ML_UP_THRESHOLD * 100)}%`;
   setPosePrompt(null);
   setCounterStatus("Imported. Start push-ups!", "good");
 
@@ -1673,7 +2126,24 @@ function applyImportedData(data) {
   state.capturedDots = importedCaptures;
   state.captureId = importedCaptures.reduce((max, capture) => Math.max(max, capture.id), 0);
 
+  const importedTraining = Array.isArray(data.trainingSamples)
+    ? data.trainingSamples
+        .map((sample, index) => ({
+          id: Number.isFinite(sample?.id) ? sample.id : index + 1,
+          label: sample?.label === "up" || sample?.label === "down" ? sample.label : null,
+          capturedAt:
+            typeof sample?.capturedAt === "string" ? sample.capturedAt : new Date().toISOString(),
+          frame: Number.isFinite(sample?.frame) ? sample.frame : 0,
+          points: cleanFrame(sample?.points),
+        }))
+        .filter((sample) => sample.label && sample.points)
+        .slice(-TRAINING_SAMPLE_LIMIT)
+    : [];
+  state.trainingSamples = importedTraining;
+  state.trainingId = importedTraining.reduce((max, sample) => Math.max(max, sample.id), 0);
+
   updateCaptureNote();
+  updateTrainingNote();
   updateCounterUI();
 }
 
@@ -1683,19 +2153,24 @@ function setCalibrationProgress(percent) {
   els.calibrationTrack.setAttribute("aria-valuenow", String(value));
 }
 
-function updateDownProbability(metrics, now) {
-  if (!metrics || !Number.isFinite(metrics.avgAngle)) {
+function updateDownProbability(metrics, now, phase) {
+  if (!metrics || !phase || !Number.isFinite(phase.pDown)) {
     state.downProbability = 0;
     state.downProbabilityAt = 0;
     setDownProbability(0);
     return;
   }
 
+  // Classifier probability is already EMA-smoothed in classifyPhase.
+  if (phase.source !== MODE_HEURISTIC) {
+    state.downProbability = phase.pDown;
+    state.downProbabilityAt = now;
+    setDownProbability(state.downProbability);
+    return;
+  }
+
   // 0% at a straight-arm angle, 100% at the DOWN threshold and below.
-  const raw = Math.max(
-    0,
-    Math.min(1, (UP_ANGLE_MIN - metrics.avgAngle) / (UP_ANGLE_MIN - DOWN_ANGLE_MAX)),
-  );
+  const raw = phase.pDown;
 
   if (!state.downProbabilityAt) {
     state.downProbability = raw;
